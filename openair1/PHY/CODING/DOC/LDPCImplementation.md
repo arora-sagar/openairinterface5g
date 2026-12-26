@@ -102,3 +102,47 @@ Libraries implementing the LDPC algorithms must be named `libldpc<_version>.so`,
 * `LDPCencoder32` implementing type `LDPC_encoderfunc32_t *`, specifically for
   CUDA offload. This is not used by the LDPC slot coding interface, but must be
   defined in a shared library to load successfully.
+
+## aarch64 implementation for `libldpc.so`
+
+The decoder changes below are compiled on aarch64 only (tuned on a Cortex-A72, NXP LX2160A, 32 KB L1D); x86 keeps the
+AVX2/AVX512 flooding decoder. Some encoder changes apply to every platform, as marked. No configuration change is needed.
+
+### Decoder
+
+The flooding decoder makes about 10 passes per iteration over edge-sized buffers (55 KB each at BG1 rate 2/3), which is
+memory bound on a 32 KB L1D: 678 us per code block at BG1 R2/3. The aarch64 build instead uses a layered (row-serial)
+normalized min-sum decoder ([nrLDPC_layered_neon.h](../nrLDPC_decoder/nrLDPC_layered_neon.h)):
+
+* one check-node row at a time against the posterior LLRs, which stay in cache; each check-node message is read and
+  written once per iteration; min1/min2 normalized min-sum (x3/4); layered scheduling needs about half the iterations;
+* the parity check matrix comes from the LUTs `nrLDPC_init()` already selected, so every BG / Zc / rate is covered;
+* rows whose degree-1 parity column was not transmitted are dropped: they pass 0 to every other column (more than half of
+  the BG1 rows at rate ~0.55), the output is unchanged;
+* the posteriors are saturating int8 (16 lanes per instruction). Once a posterior saturates, removing the previous
+  message no longer gives the right sum and the decoder can stay trapped, mostly at low code rate where the punctured
+  columns sum messages from up to ~30 rows. The check-node messages are therefore capped at 40
+  (`NR_LDPC_LAYERED_MAX_MSG`), chosen with `ldpctest` over all code rates and SNRs;
+* the input LLRs are scaled down before decoding, also for int8 headroom. Their scale depends on the modulation, the layer
+  count and the MIMO detector, so the decoder measures the mean |LLR| of the received LLRs and scales it to 22
+  (`NR_LDPC_LAYERED_MEAN_TARGET`), or 14 with 40 or more active rows (code rate below ~0.35), where a posterior sums
+  more messages. Both values were chosen by BLER over 1, 2 and 4 layers.
+
+The NEON hard decision and `bnProcPc` replace the SIMDe AVX2 paths used by the flooding decoder on aarch64
+(llr2bit 11.3 us per CB, bnProcPc 29.6 us per iteration at BG1 R2/3 before).
+
+### Encoder
+
+* aarch64: each encoding task packs its own group of up to 8 code blocks into the output buffer (an 8x8 bit transpose per 16
+  bytes, no vector-to-general-register moves) instead of the caller packing all of them after the join; that serial loop
+  was ~27% of the TX thread at 4 layers.
+* All platforms: the caller takes encoding tasks alongside the pool workers instead of blocking in the join (with a 2-core encoding
+  pool one core used to idle).
+* All platforms: lifting sizes without a generated encoder (BG1 Zc < 176, BG2 Zc < 72), used by small TBs, now use a vectorised
+  generator-matrix encoder instead of the byte-wise fallback `encode_parity_check_part_orig()`: bit-exact for every BG,
+  lifting size and Kb (1530 random cases); BG1 Zc 144 on A72 1538 -> 63 us, on x86 175 -> 12 us.
+
+### Run-time option
+
+On aarch64, `OAI_LDPC_DECODER=flooding` in the environment, read when the library is loaded, selects the flooding decoder
+instead of the layered one.
