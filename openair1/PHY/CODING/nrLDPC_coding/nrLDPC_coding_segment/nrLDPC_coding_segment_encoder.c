@@ -34,6 +34,7 @@
  * \param output nrLDPC_coding_segment_encoder with concatenated segments and packed bits
  * \param Eoffset offset in number of bits of the first segment of the segment group within output
  */
+#if !defined(__aarch64__)
 static void write_task_output(uint8_t *f,
                               uint32_t E,
                               uint8_t *f2,
@@ -83,54 +84,6 @@ static void write_task_output(uint8_t *f,
     output_p++;
   }
 
-#elif defined(__aarch64__)
-  uint16_t *output_p = (uint16_t*)output;
-  const int8_t __attribute__ ((aligned (16))) ucShift[8][16] = {
-    {0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7},     // segment 0
-    {-1,0,1,2,3,4,5,6,-1,0,1,2,3,4,5,6},   // segment 1
-    {-2,-1,0,1,2,3,4,5,-2,-1,0,1,2,3,4,5}, // segment 2
-    {-3,-2,-1,0,1,2,3,4,-3,-2,-1,0,1,2,3,4}, // segment 3
-    {-4,-3,-2,-1,0,1,2,3,-4,-3,-2,-1,0,1,2,3}, // segment 4
-    {-5,-4,-3,-2,-1,0,1,2,-5,-4,-3,-2,-1,0,1,2}, // segment 5
-    {-6,-5,-4,-3,-2,-1,0,1,-6,-5,-4,-3,-2,-1,0,1}, // segment 6
-    {-7,-6,-5,-4,-3,-2,-1,0,-7,-6,-5,-4,-3,-2,-1,0}}; // segment 7
-  const uint8_t __attribute__ ((aligned (16))) masks[16] = 
-      {0x1,0x2,0x4,0x8,0x10,0x20,0x40,0x80,0x1,0x2,0x4,0x8,0x10,0x20,0x40,0x80};
-  int8x16_t vshift[8];
-  for (int n=0;n<8;n++) vshift[n] = vld1q_s8(ucShift[n]);
-  uint8x16_t vmask  = vld1q_u8(masks);
-
-  for (int i=0;i<E2;i+=16) {
-    uint32_t Eoffset2 = Eoffset;
-    if (i<E) {	
-      for (int j=0; j < E2_first_segment; j++) {
-        uint32_t Eoffset2_byte = Eoffset2 >> 4;
-        uint32_t Eoffset2_bit = Eoffset2 & 15;
-        uint8x16_t cshift = vandq_u8(vshlq_u8(((uint8x16_t*)f)[i >> 4],vshift[j]),vmask);
-        int32_t tmp = (int)vaddv_u8(vget_low_u8(cshift));
-        tmp += (int)(vaddv_u8(vget_high_u8(cshift))<<8);
-        *(output_p + Eoffset2_byte)   |= (uint16_t)(tmp<<Eoffset2_bit);
-        *(output_p + Eoffset2_byte+1) |= (uint16_t)(tmp>>(16-Eoffset2_bit));
-        Eoffset2 += E;
-      }
-    } else {
-      for (int j=0; j < E2_first_segment; j++) {
-        Eoffset2 += E;
-      }
-    }
-    for (int j=E2_first_segment; j < nb_segments; j++) {
-      uint32_t Eoffset2_byte = Eoffset2 >> 4;
-      uint32_t Eoffset2_bit = Eoffset2 & 15;
-      uint8x16_t cshift = vandq_u8(vshlq_u8(((uint8x16_t*)f2)[i >> 4],vshift[j]),vmask);
-      int32_t tmp = (int)vaddv_u8(vget_low_u8(cshift));
-      tmp += (int)(vaddv_u8(vget_high_u8(cshift))<<8);
-      *(output_p + Eoffset2_byte)   |= (uint16_t)(tmp<<Eoffset2_bit);
-      *(output_p + Eoffset2_byte+1) |= (uint16_t)(tmp>>(16-Eoffset2_bit));
-      Eoffset2 += E2;
-    }
-    output_p++;
-  }
-       
 #else
   uint32_t *output_p = (uint32_t*)output;
 
@@ -174,6 +127,103 @@ static void write_task_output(uint8_t *f,
   } 
 #endif
 }
+#else
+/* OR one 16-bit word of packed output. Words strictly inside [lo, hi] belong to this group
+ * alone; lo and hi can share bits with the neighbouring groups, which other tasks write at
+ * the same time, so those take an atomic OR. Zero contributions (the bits past E of a
+ * segment) are skipped: an ordinary |= 0 on a neighbour's word could still lose its bits. */
+static inline void or16_group(uint16_t *out, uint32_t w, uint32_t v, uint32_t lo, uint32_t hi)
+{
+  const uint16_t b = (uint16_t)v;
+  if (!b)
+    return;
+  if (w <= lo || w >= hi)
+    __atomic_fetch_or(&out[w], b, __ATOMIC_RELAXED);
+  else
+    out[w] |= b;
+}
+
+/* 16 interleaver output bytes, bit j of each byte belonging to code block j, to 8 uint16 words: word j
+ * holds bit j of bytes 0..15 (bit k from byte k). 8x8 bit-matrix transpose of each 8-byte half by three
+ * delta swaps, then the two halves are zipped into words. */
+static inline uint8x16_t bit_transpose_16x8(uint8x16_t in)
+{
+  uint64x2_t x = vreinterpretq_u64_u8(in), t;
+  t = vandq_u64(veorq_u64(x, vshrq_n_u64(x, 7)), vdupq_n_u64(0x00AA00AA00AA00AAULL));
+  x = veorq_u64(x, veorq_u64(t, vshlq_n_u64(t, 7)));
+  t = vandq_u64(veorq_u64(x, vshrq_n_u64(x, 14)), vdupq_n_u64(0x0000CCCC0000CCCCULL));
+  x = veorq_u64(x, veorq_u64(t, vshlq_n_u64(t, 14)));
+  t = vandq_u64(veorq_u64(x, vshrq_n_u64(x, 28)), vdupq_n_u64(0x00000000F0F0F0F0ULL));
+  x = veorq_u64(x, veorq_u64(t, vshlq_n_u64(t, 28)));
+  const uint8x16_t b = vreinterpretq_u8_u64(x);
+  return vzip1q_u8(b, vextq_u8(b, b, 8));
+}
+
+/* 64 interleaver output bytes to 8 uint64: word j holds bit j of bytes 0..63 (bit k from byte k) */
+static inline void bit_transpose_64x8(const uint8_t *in, uint64_t w[8])
+{
+  const uint16x8_t a0 = vreinterpretq_u16_u8(bit_transpose_16x8(vld1q_u8(in)));
+  const uint16x8_t a1 = vreinterpretq_u16_u8(bit_transpose_16x8(vld1q_u8(in + 16)));
+  const uint16x8_t a2 = vreinterpretq_u16_u8(bit_transpose_16x8(vld1q_u8(in + 32)));
+  const uint16x8_t a3 = vreinterpretq_u16_u8(bit_transpose_16x8(vld1q_u8(in + 48)));
+  const uint32x4_t lo01 = vreinterpretq_u32_u16(vzip1q_u16(a0, a1)), lo23 = vreinterpretq_u32_u16(vzip1q_u16(a2, a3));
+  const uint32x4_t hi01 = vreinterpretq_u32_u16(vzip2q_u16(a0, a1)), hi23 = vreinterpretq_u32_u16(vzip2q_u16(a2, a3));
+  vst1q_u64(w, vreinterpretq_u64_u32(vzip1q_u32(lo01, lo23)));
+  vst1q_u64(w + 2, vreinterpretq_u64_u32(vzip2q_u32(lo01, lo23)));
+  vst1q_u64(w + 4, vreinterpretq_u64_u32(vzip1q_u32(hi01, hi23)));
+  vst1q_u64(w + 6, vreinterpretq_u64_u32(vzip2q_u32(hi01, hi23)));
+}
+
+/* aarch64 write_task_output() run by each encoding task for its own group of up to 8 code
+ * blocks, instead of serially on the calling thread after the join (that loop was ~27% of
+ * L1_tx_thread at 4 layers). Same bit layout as write_task_output(); output must be zeroed.
+ * Bit transposes turn 64 interleaver output bytes into 64 output bits of each of the 8 code
+ * blocks, ORed in with one unaligned 64-bit access away from the words shared with the
+ * neighbouring tasks (those take the atomic path). */
+static void write_task_output_group(uint8_t *f,
+                                    uint32_t E,
+                                    uint8_t *f2,
+                                    uint32_t E2,
+                                    uint32_t E2_first_segment,
+                                    uint32_t nb_segments,
+                                    uint8_t *output,
+                                    uint32_t Eoffset)
+{
+  uint16_t *out = (uint16_t *)output;
+  const uint32_t Eend = Eoffset + E * E2_first_segment + E2 * (nb_segments - E2_first_segment);
+  const uint32_t lo = Eoffset >> 4, hi = (Eend - 1) >> 4;
+  uint64_t w[8] __attribute__((aligned(16))), w2[8] __attribute__((aligned(16)));
+
+  // f and f2 are zeroed up to a multiple of 64 bytes past E and E2
+  for (uint32_t i = 0; i < E2; i += 64) {
+    if (i < E)
+      bit_transpose_64x8(f + i, w);
+    if (E2_first_segment < nb_segments)
+      bit_transpose_64x8(f2 + i, w2);
+    uint32_t Eoffset2 = Eoffset;
+    for (uint32_t j = 0; j < nb_segments; j++) {
+      const bool first = j < E2_first_segment;
+      const uint64_t v = first ? (i < E ? w[j] : 0) : w2[j];
+      if (v) {
+        const uint32_t pos = Eoffset2 + i, W = pos >> 4, bit = pos & 15;
+        if (W > lo && W + 4 < hi) {
+          uint64_t o;
+          memcpy(&o, out + W, sizeof(o));
+          o |= v << bit;
+          memcpy(out + W, &o, sizeof(o));
+          if (bit)
+            out[W + 4] |= (uint16_t)(v >> (64 - bit));
+        } else {
+          const unsigned __int128 x = (unsigned __int128)v << bit;
+          for (uint32_t k = 0; k < 5; k++)
+            or16_group(out, W + k, (uint16_t)(x >> (16 * k)), lo, hi);
+        }
+      }
+      Eoffset2 += first ? E : E2;
+    }
+  }
+}
+#endif // !__aarch64__
 
 /**
  * \typedef ldpc8blocks_args_t
@@ -229,9 +279,11 @@ static void ldpc8blocks(void *p)
   uint32_t E2=E;
   bool Eshift=false;
   uint32_t Emax = E;
+  uint32_t E2_first_segment __attribute__((unused)) = macro_segment_end - macro_segment; // aarch64 only
   for (int s=macro_segment;s<macro_segment_end;s++)
       if (nrLDPC_TB_encoding_parameters->segments[s].E != E) {
 	 E2=nrLDPC_TB_encoding_parameters->segments[s].E;
+         E2_first_segment = s - macro_segment;
          Eshift=true;
          if(E2 > Emax)
            Emax = E2;
@@ -310,6 +362,13 @@ static void ldpc8blocks(void *p)
                          mod_order,
                          e,
                          f2);
+
+#if defined(__aarch64__)
+  uint32_t Eoffset = 0;
+  for (int s = 0; s < macro_segment; s++)
+    Eoffset += nrLDPC_TB_encoding_parameters->segments[s].E;
+  write_task_output_group(f, E, f2, E2, E2_first_segment, macro_segment_end - macro_segment, impp->output, Eoffset);
+#endif
 
   completed_task_ans(impp->ans);
 }
@@ -405,6 +464,7 @@ int nrLDPC_coding_encoder(nrLDPC_slot_encoding_parameters_t *nrLDPC_slot_encodin
   // Execute thread pool tasks
   join_task_ans(&ans);
 
+#if !defined(__aarch64__) // aarch64: each task wrote its own group (write_task_output_group)
   // Write output
   nbTasks = 0;
   for (int dlsch_id = 0; dlsch_id < nrLDPC_slot_encoding_parameters->nb_TBs; dlsch_id++) {
@@ -446,6 +506,7 @@ int nrLDPC_coding_encoder(nrLDPC_slot_encoding_parameters_t *nrLDPC_slot_encodin
     }
     nbTasks += n_seg;
   }
+#endif
 
   return 0;
 }
