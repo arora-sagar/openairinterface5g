@@ -22,6 +22,7 @@
 
 // #define NR_LDPC_PROFILER_DETAIL(test, a)
 #define NR_LDPC_PROFILER_DETAIL(test, a) if (test) {a;}
+#include "nrLDPC_layered_neon.h"
 
 #include "openair1/PHY/CODING/nrLDPC_extern.h"
 
@@ -46,8 +47,16 @@ static inline uint32_t nrLDPC_decoder_core(int8_t* p_llr,
                                            t_nrLDPC_time_stats* p_profiler,
                                            decode_abort_t* ab);
 
+#if defined(__aarch64__)
+static bool use_flooding = false;
+#endif
+
 int32_t LDPCinit()
 {
+#if defined(__aarch64__)
+  const char *m = getenv("OAI_LDPC_DECODER");
+  use_flooding = m && !strcmp(m, "flooding");
+#endif
   return 0;
 }
 
@@ -70,7 +79,12 @@ int32_t LDPCdecoder(t_nrLDPC_dec_params* p_decParams,
   numLLR = nrLDPC_init(p_decParams, p_lut);
 
   // Launch LDPC decoder core for one segment
+#if defined(__aarch64__)
+  int numIter = use_flooding ? nrLDPC_decoder_core(p_llr, p_out, numLLR, p_lut, p_decParams, p_profiler, ab)
+                             : nrLDPC_decoder_layered(p_llr, p_out, numLLR, p_lut, p_decParams, p_profiler, ab);
+#else
   int numIter = nrLDPC_decoder_core(p_llr, p_out, numLLR, p_lut, p_decParams, p_profiler, ab);
+#endif
   if (numIter >= p_decParams->numMaxIter) {
     LOG_D(PHY, "set abort: %d, %d\n", numIter, p_decParams->numMaxIter);
     set_abort(ab, true);
