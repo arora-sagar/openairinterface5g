@@ -252,7 +252,7 @@ int LDPCencoder(uint8_t **input, uint8_t *output, encoder_implemparams_t *impp)
     encode_parity_check_part_optim(cc, dd, BG, Zc, simd_size, ncols);
     if(impp->tparity != NULL) stop_meas(impp->tparity);
   } else {
-    if (encode_parity_check_part_orig(cc, dd, BG, Zc, Kb, block_length)!=0) {
+    if (encode_parity_check_part_fast(cc, dd, BG, Zc, Kb, block_length)!=0) {
       printf("Problem with encoder\n");
       return(-1);
     }

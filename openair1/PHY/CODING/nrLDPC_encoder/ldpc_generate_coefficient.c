@@ -10,6 +10,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
+#include <stdint.h>
 #include "Gen_shift_value.h"
 #include "assertions.h"
 
@@ -402,5 +403,58 @@ static inline int encode_parity_check_part_orig(unsigned char *c,unsigned char *
     }
   }
   return(0);
+}
+
+/* encode_parity_check_part_orig() reorganised, same result: at step i2 the orig loop has rotated each input block
+ * left by i2 + 1, so parity row i1 is the XOR, over the generator shifts g of each (i1, i3), of input block i3
+ * rotated left by g + 1. With each block stored twice in a row, every term is one contiguous Zc-byte XOR (vectorised)
+ * instead of Zc scattered byte loads plus a memmove of all blocks per bit. Used where no per-Zc generated encoder
+ * exists (BG1 Zc < 176, BG2 Zc < 72), e.g. a 372-byte TB at MCS 21 (BG1, Zc 144): 1.5 ms on Cortex-A72 with orig. */
+static inline int encode_parity_check_part_fast(unsigned char *c, unsigned char *d, short BG, short Zc, short Kb, short block_length)
+{
+  const short *Gen_shift_values = choose_generator_matrix(BG, Zc);
+  const short *no_shift_values, *pointer_shift_values;
+  short nrows, ncols, rate;
+  if (BG == 1) {
+    no_shift_values = no_shift_values_BG1;
+    pointer_shift_values = pointer_shift_values_BG1;
+    nrows = 46;
+    ncols = 22;
+    rate = 3;
+  } else if (BG == 2) {
+    no_shift_values = no_shift_values_BG2;
+    pointer_shift_values = pointer_shift_values_BG2;
+    nrows = 42;
+    ncols = 10;
+    rate = 5;
+  } else {
+    printf("problem with BG: is %d\n", BG);
+    return -1;
+  }
+  const int no_punctured_columns = (int)((nrows - 2) * Zc + block_length - block_length * rate) / Zc;
+  // each block twice, plus 8 spare bytes so the last 8-byte word of a row read stays in the buffer
+  unsigned char c2[22 * 2 * 384 + 8];
+  for (int i3 = 0; i3 < Kb; i3++) {
+    memcpy(c2 + i3 * 2 * Zc, c + i3 * Zc, Zc);
+    memcpy(c2 + i3 * 2 * Zc + Zc, c + i3 * Zc, Zc);
+  }
+  const int nw = (Zc + 7) / 8; // row in 8-byte words; the bytes past Zc are garbage and not copied out
+  for (int i1 = 0; i1 < nrows - no_punctured_columns; i1++) {
+    uint64_t row[48] = {0};
+    for (int i3 = 0; i3 < Kb; i3++) {
+      const int t = i1 * ncols + i3;
+      const short *g = Gen_shift_values + pointer_shift_values[t];
+      for (int i4 = 0; i4 < no_shift_values[t]; i4++) {
+        const unsigned char *src = c2 + i3 * 2 * Zc + (g[i4] + 1) % Zc;
+        for (int k = 0; k < nw; k++) {
+          uint64_t w;
+          memcpy(&w, src + 8 * k, 8);
+          row[k] ^= w;
+        }
+      }
+    }
+    memcpy(d + i1 * Zc, row, Zc);
+  }
+  return 0;
 }
 
