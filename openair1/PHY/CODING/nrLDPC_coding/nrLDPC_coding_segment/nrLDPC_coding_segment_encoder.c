@@ -16,6 +16,7 @@
 #include <openair2/UTIL/OPT/opt.h>
 
 #include <syscall.h>
+#include <stdatomic.h>
 
 #define DEBUG_LDPC_ENCODING
 //#define DEBUG_LDPC_ENCODING_FREE 1
@@ -404,11 +405,31 @@ static int nrLDPC_launch_TB_encoding(nrLDPC_slot_encoding_parameters_t *nrLDPC_s
     perJobImpp->nrLDPC_TB_encoding_parameters = nrLDPC_TB_encoding_parameters;
     perJobImpp->f = f[j];
     perJobImpp->f2 = f2[j];
-
-    task_t t = {.func = ldpc8blocks, .args = perJobImpp};
-    pushTpool(nrLDPC_slot_encoding_parameters->threadPool, t);
   }
   return n_tasks;
+}
+
+/* The 8-block tasks of a slot, taken in turn by the caller and the pool workers, so that the caller's core encodes
+ * too instead of idling in join_task_ans(). */
+typedef struct {
+  ldpc8blocks_args_t *arr;
+  int n;
+  _Atomic int next;
+  task_ans_t *ans;
+} enc_drain_t;
+
+static void enc_drain_run(enc_drain_t *d)
+{
+  int i;
+  while ((i = atomic_fetch_add_explicit(&d->next, 1, memory_order_relaxed)) < d->n)
+    ldpc8blocks(&d->arr[i]);
+}
+
+static void enc_drain(void *arg)
+{
+  enc_drain_t *d = arg;
+  enc_drain_run(d);
+  completed_task_ans(d->ans); // d is on the caller's stack: it waits for every helper
 }
 
 int nrLDPC_coding_encoder(nrLDPC_slot_encoding_parameters_t *nrLDPC_slot_encoding_parameters)
@@ -435,8 +456,15 @@ int nrLDPC_coding_encoder(nrLDPC_slot_encoding_parameters_t *nrLDPC_slot_encodin
   uint8_t f2[nbTasks][Emax_ceil_mod] __attribute__((aligned(64)));
 
   ldpc8blocks_args_t arr[nbTasks];
+  // helpers: the pool workers, less the caller if it is one of them
+  tpool_t *pool = nrLDPC_slot_encoding_parameters->threadPool;
+  int n_helpers = pool ? (int)pool->len_thr - (get_tpool_worker_index() >= 0 ? 1 : 0) : 0;
+  if (n_helpers > nbTasks - 1)
+    n_helpers = nbTasks - 1;
+  if (n_helpers < 0)
+    n_helpers = 0;
   task_ans_t ans;
-  init_task_ans(&ans, nbTasks);
+  init_task_ans(&ans, nbTasks + n_helpers);
   thread_info_tm_t t_info = {.buf = (uint8_t *)arr, .len = 0, .cap = nbTasks, .ans = &ans};
 
   int nbEncode = 0;
@@ -461,7 +489,10 @@ int nrLDPC_coding_encoder(nrLDPC_slot_encoding_parameters_t *nrLDPC_slot_encodin
   if (nbEncode < nbTasks) {
     completed_many_task_ans(&ans, nbTasks - nbEncode);
   }
-  // Execute thread pool tasks
+  enc_drain_t drain = {.arr = arr, .n = nbEncode, .next = 0, .ans = &ans};
+  for (int h = 0; h < n_helpers; h++)
+    pushTpool(pool, (task_t){.func = enc_drain, .args = &drain});
+  enc_drain_run(&drain);
   join_task_ans(&ans);
 
 #if !defined(__aarch64__) // aarch64: each task wrote its own group (write_task_output_group)
