@@ -70,6 +70,26 @@ static inline void nrLDPC_bnProcPc(t_nrLDPC_lut* p_lut, int8_t* bnProcBuf, int8_
                 res[i] = simde_mm256_permute4x64_epi64(packed, 0xD8);
             }
         }
+#elif defined(__aarch64__)
+        {
+            /* |sum| <= 31 * 127 fits int16: plain widening adds (vaddw), saturate once at the end. */
+            const int8_t *buf = &bnProcBuf[bnStart];
+            const int8_t *llr = &llrProcBuf[llrStart];
+            int8_t *res = &llrRes[llrStart];
+            const uint32_t off = numBN * NR_LDPC_ZMAX;
+            const uint32_t M = (numBN * Z + 15) >> 4;
+            for (uint32_t i = 0; i < M; i++) {
+                const int8x16_t l = vld1q_s8(llr + 16 * i);
+                int16x8_t lo = vmovl_s8(vget_low_s8(l));
+                int16x8_t hi = vmovl_high_s8(l);
+                for (uint32_t k = 0; k < numCN; k++) {
+                    const int8x16_t b = vld1q_s8(buf + k * off + 16 * i);
+                    lo = vaddw_s8(lo, vget_low_s8(b));
+                    hi = vaddw_high_s8(hi, b);
+                }
+                vst1q_s8(res + 16 * i, vqmovn_high_s16(vqmovn_s16(lo), hi));
+            }
+        }
 #else
         {
             simde__m128i *buf = (simde__m128i *) &bnProcBuf[bnStart];
@@ -165,6 +185,14 @@ static inline void nrLDPC_bnProc(t_nrLDPC_lut* p_lut, int8_t* bnProcBuf, int8_t*
 */
 static inline void nrLDPC_llr2bit(uint8_t* out, int8_t* llrOut, uint16_t numLLR)
 {
+#if defined(__aarch64__)
+    uint32_t i = 0;
+    for (; i + 16 <= numLLR; i += 16)
+        vst1q_u8(out + i, vshrq_n_u8(vreinterpretq_u8_s8(vld1q_s8(llrOut + i)), 7));
+    for (; i < numLLR; i++)
+        out[i] = llrOut[i] < 0;
+    return;
+#endif
     simde__m256i* p_llrOut = (simde__m256i*) llrOut;
     simde__m256i* p_out    = (simde__m256i*) out;
     const uint32_t M  = numLLR >> 5;
@@ -191,6 +219,32 @@ static inline void nrLDPC_llr2bit(uint8_t* out, int8_t* llrOut, uint16_t numLLR)
 */
 static inline void nrLDPC_llr2bitPacked(uint8_t* out, int8_t* llrOut, uint16_t numLLR)
 {
+#if defined(__aarch64__)
+    /* sign bit -> MSB-first weight, then three pairwise-add levels fold each run of 8 LLRs into one byte */
+    static const uint8_t w8[16] __attribute__((aligned(16))) = {128, 64, 32, 16, 8, 4, 2, 1, 128, 64, 32, 16, 8, 4, 2, 1};
+    const uint8x16_t w = vld1q_u8(w8);
+#define LLR2W(p) vandq_u8(vreinterpretq_u8_s8(vshrq_n_s8(vld1q_s8(p), 7)), w)
+    uint32_t i = 0;
+    for (; i + 64 <= numLLR; i += 64) {
+        const uint8x16_t ab = vpaddq_u8(LLR2W(llrOut + i), LLR2W(llrOut + i + 16));
+        const uint8x16_t cd = vpaddq_u8(LLR2W(llrOut + i + 32), LLR2W(llrOut + i + 48));
+        const uint8x16_t x = vpaddq_u8(ab, cd);
+        vst1_u8(out + (i >> 3), vget_low_u8(vpaddq_u8(x, x)));
+    }
+    for (; i + 16 <= numLLR; i += 16) {
+        const uint8x16_t x = vpaddq_u8(LLR2W(llrOut + i), LLR2W(llrOut + i));
+        const uint8x16_t y = vpaddq_u8(x, x);
+        vst1_lane_u16((uint16_t *)(out + (i >> 3)), vreinterpret_u16_u8(vget_low_u8(vpaddq_u8(y, y))), 0);
+    }
+#undef LLR2W
+    if (i < numLLR) {
+        for (uint32_t b = i >> 3; b < (numLLR + 7) >> 3; b++)
+            out[b] = 0;
+        for (; i < numLLR; i++)
+            out[i >> 3] |= (uint8_t)((llrOut[i] < 0) << (7 - (i & 7)));
+    }
+    return;
+#endif
     const uint8_t constShuffle[32] __attribute__((aligned(32))) =
         {7,6,5,4,3,2,1,0, 15,14,13,12,11,10,9,8, 7,6,5,4,3,2,1,0, 15,14,13,12,11,10,9,8};
     const simde__m256i* p_shuffle = (simde__m256i*) constShuffle;
